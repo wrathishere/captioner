@@ -1,0 +1,58 @@
+name: Build Windows installer
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
+      - name: Install build dependencies
+        run: |
+          npm ci
+          pip install -r backend/requirements.txt pytest
+          npm run assets
+      - name: Fetch bundled runtimes
+        shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Private repositories have little free artifact storage, so they build without NVIDIA libraries.
+          CPU_ONLY: ${{ github.event.repository.private }}
+        run: ./scripts/fetch-runtime.ps1 -CpuOnly:($env:CPU_ONLY -eq 'true')
+      - name: Unit tests
+        shell: bash
+        run: |
+          export PATH="$PWD/vendor/ffmpeg:$PATH"
+          node --test src/lib/captions.test.mjs
+          python -m pytest -q backend/tests
+      - name: Build installer
+        run: npm run dist
+      - name: Install and test the installed app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-ChildItem release\CaptionStudio-Setup-*.exe).FullName
+          $target = 'C:\CaptionStudioTest'
+          Start-Process $setup -ArgumentList '/S', "/D=$target" -Wait
+          $app = Start-Process "$target\Caption Studio.exe" -ArgumentList '--smoke-test' -PassThru -Wait
+          if ($app.ExitCode -ne 0) { throw "The app did not start (exit $($app.ExitCode))" }
+          # Reinstalling over the top (an update) must keep user data.
+          $data = "$env:APPDATA\Caption Studio\data"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          'keep' | Set-Content "$data\update-check.txt"
+          Start-Process $setup -ArgumentList '/S', "/D=$target" -Wait
+          if (-not (Test-Path "$data\update-check.txt")) { throw 'User data was lost on update' }
+          & "$target\resources\python\python.exe" scripts\smoke_test.py "$target\resources"
+          if ($LASTEXITCODE -ne 0) { throw 'End-to-end test failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CaptionStudio-Setup
+          path: release/CaptionStudio-Setup-*.exe
+          compression-level: 0
+          retention-days: 3
